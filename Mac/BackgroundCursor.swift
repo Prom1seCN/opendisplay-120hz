@@ -12,7 +12,11 @@ import Foundation
 
 enum BackgroundCursor {
     private static let lock = NSLock()
-    private static var hidden = false
+    // CGDisplayHideCursor uses an independent hide count for each display.
+    // Keep our own count as well so independent features (the portal and the
+    // local-cursor overlay) can both require the cursor hidden without one
+    // feature's show() exposing it for the other.
+    private static var hiddenCounts: [CGDirectDisplayID: Int] = [:]
 
     private static let allowed: Bool = {
         typealias ConnectionFn = @convention(c) () -> Int32
@@ -25,19 +29,24 @@ enum BackgroundCursor {
             cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
     }()
 
-    /// Balanced with `show()`: a second hide is a no-op, so callers never
-    /// have to count.
-    static func hide() {
+    /// Balanced with `show(.displayID:)`. Repeated calls are counted because
+    /// callers can own independent reasons to hide the cursor.
+    static func hide(displayID: CGDirectDisplayID = CGMainDisplayID()) {
         lock.lock(); defer { lock.unlock() }
-        guard !hidden, allowed else { return }
-        hidden = true
-        CGDisplayHideCursor(CGMainDisplayID())
+        guard allowed else { return }
+        let old = hiddenCounts[displayID, default: 0]
+        hiddenCounts[displayID] = old + 1
+        if old == 0 { CGDisplayHideCursor(displayID) }
     }
 
-    static func show() {
+    static func show(displayID: CGDirectDisplayID = CGMainDisplayID()) {
         lock.lock(); defer { lock.unlock() }
-        guard hidden else { return }
-        hidden = false
-        CGDisplayShowCursor(CGMainDisplayID())
+        guard allowed, let old = hiddenCounts[displayID], old > 0 else { return }
+        if old == 1 {
+            hiddenCounts.removeValue(forKey: displayID)
+            CGDisplayShowCursor(displayID)
+        } else {
+            hiddenCounts[displayID] = old - 1
+        }
     }
 }

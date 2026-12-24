@@ -51,7 +51,7 @@ struct PixelSize: Equatable {
 struct VideoStreamConfiguration: Equatable {
     static let h264Codec = "h264"
     static let hevcCodec = "hevc"
-    static let defaultFramesPerSecond = 60
+    static let defaultFramesPerSecond = 120
     // H.264 High@L5.2 MaxFS and MaxMBPS. Keeping these as codec constraints,
     // rather than a model/display special case, is what makes 5K and future
     // receiver sizes follow the same selection path.
@@ -112,9 +112,10 @@ struct VideoStreamConfiguration: Equatable {
         let scaled = PixelSize(
             width: even(Int(Double(shown.width) * quality.scale)),
             height: even(Int(Double(shown.height) * quality.scale)))
-        let targetFPS = max(1, min(requestedFramesPerSecond,
-                                   displayMaxFrameRate.flatMap { $0 > 0 ? $0 : nil }
-                                       ?? requestedFramesPerSecond))
+        // This fork keeps the selected frame rate instead of lowering it to the
+        // receiver's advertised maximum. The official iPad receiver still
+        // decodes the faster stream when ProMotion is active.
+        let targetFPS = max(1, requestedFramesPerSecond)
 
         // Absence is the legacy H.264 contract. Never infer HEVC support from
         // an older receiver that did not advertise codec capabilities.
@@ -158,9 +159,7 @@ struct VideoStreamConfiguration: Equatable {
             }
 
             var fps = targetFPS
-            if let maximum = capability?.maxFrameRate, maximum > 0 {
-                fps = min(fps, maximum)
-            }
+            // The receiver's advertised maxFrameRate is intentionally ignored.
             if let pixelsPerSecond = capability?.maxPixelsPerSecond,
                pixelsPerSecond > 0 {
                 let pixels = size.width * size.height
@@ -171,7 +170,8 @@ struct VideoStreamConfiguration: Equatable {
                 fps = safeH264FrameRate(width: size.width, height: size.height,
                                         requested: fps)
             }
-            return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
+            let scaledBitrate = quality.bitrate * max(1, fps) / 60
+            return Self(codec: codec, encodedSize: size, bitrate: scaledBitrate,
                         framesPerSecond: fps)
         }
 

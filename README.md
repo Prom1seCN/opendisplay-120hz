@@ -26,6 +26,11 @@ scroll input.
 
 ---
 
+> **OpenDisplay 120 Hz fork:** This repository stays close to upstream
+> OpenDisplay and keeps the official iPad receiver unchanged. On the tested
+> M1 MacBook Air and ProMotion iPad Pro it raises the Mac sender to 120 fps
+> and includes the cursor and pipeline fixes documented in [120HZ.md](120HZ.md).
+
 ## Why OpenDisplay exists
 
 Turning an iPhone or iPad into an external display for a Mac is a solved

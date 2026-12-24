@@ -123,11 +123,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     /// The limit the next encoder is created with.
     private var maxPendingEncodes: Int {
-        #if DEBUG
         let override = UserDefaults.standard.integer(forKey: "maxPendingEncodes")
         if override > 0 { return override }   // A/B knob: -maxPendingEncodes N
-        #endif
-        return 1
+        // Three frames in flight sustained 116–120 fps on the M1 test machine.
+        return 3
     }
 
     // ── Outstanding send backpressure (maxPendingSends = 3) ──────────────────
@@ -175,6 +174,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // stays gone past the grace ends the session via onDisconnected.
     private var everConnected = false
     private var disconnectedSince: Date?
+    // A transport migration tears down the old socket before the receiver
+    // has rediscovered the new one. During the replug failover its old
+    // Bonjour record can be withdrawn for several seconds even though the
+    // receiver is still running and advertises again shortly. Do not treat
+    // that expected withdrawal as proof that the app quit; the ordinary
+    // disconnect grace still ends a session that never reconnects.
+    private var transportMigrationDeadline: Date?
     // A redial over accessory mode resets the device, waits for it twice and
     // relaunches the app: 5-7 s on a Pixel, so it gets more room.
     private var disconnectGraceSeconds: TimeInterval {
@@ -287,6 +293,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var currentPathDirectLink = false
     private var lastCursorSent: (x: Double, y: Double, visible: Bool) = (-1, -1, false)
     private var lastCursorPNGHash = 0
+    // The local-cursor overlay owns the visible pointer while a stream is
+    // active. Suppress the system cursor on that display too: the virtual
+    // display can briefly composite the WindowServer cursor after capture
+    // reconfiguration, producing a second enlarged pointer in the video.
+    private let cursorSuppressionLock = NSLock()
+    private var suppressedCursorDisplayID: CGDirectDisplayID = 0
     // Cursor side channel (UDP, WiFi only): positions queue behind video
     // frames on the shared TCP socket and stutter under head-of-line
     // blocking. Opened when hello advertises cursorPort; while ready,
@@ -361,7 +373,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // pipelineLock so a reconfiguration cannot race a frame admission or
     // announcement.
     private var activeStreamConfiguration: VideoStreamConfiguration?
-    private var frameRateLimiter = FrameRateLimiter(framesPerSecond: 60)
+    private var frameRateLimiter = FrameRateLimiter(framesPerSecond: 120)
 
     private var framesSent = 0
     private var bytesSent = 0
@@ -1062,11 +1074,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                          scale: vd.scale)
         let dimensionsChanged = vd.pointsWide != pointsWide || vd.pointsHigh != pointsHigh
             || vd.scale != scale
-        let didResize = if dimensionsChanged {
-            await resizeInPlace(vd, pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
-                                arrangementKey: arrangementKey)
+        let didResize: Bool
+        if dimensionsChanged {
+            didResize = await resizeInPlace(vd, pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
+                                            arrangementKey: arrangementKey)
         } else {
-            true
+            didResize = true
         }
         try ensureActiveDisplay(vd)
         guard didResize else {
@@ -1342,10 +1355,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let config = SCStreamConfiguration()
         config.width = pixelsWide
         config.height = pixelsHigh
-        // Ask for 120 even though the virtual display is 60Hz: requesting
-        // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
-        // hair early (beat frequency) — measured ~51fps instead of 60.
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        // Request twice the selected rate so SCK's limiter has headroom instead
+        // of skipping frames that arrive a hair early because of beat frequency.
+        config.minimumFrameInterval = CMTime(
+            value: 1, timescale: CMTimeScale(max(120, selected.framesPerSecond * 2)))
         // 420v matches the encoder's native input — skips a BGRA→YUV conversion
         // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
         config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
@@ -1409,6 +1422,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             throw error
         }
+        suppressCapturedCursor(on: display.displayID)
         captureDisplayID = display.displayID
         lastCursorPNGHash = 0      // rotation rebuilds: re-send the sprite
         startCursorEcho()
@@ -1481,13 +1495,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     func switchTransport(to newTransport: SenderTransport) {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
-            let label = if case .tcp = newTransport { "WiFi" } else { "USB" }
+            let label: String
+            if case .tcp = newTransport { label = "WiFi" } else { label = "USB" }
             Log.info("switching \(self.endpointName) to \(label)")
             self.transport = newTransport
             // Fresh grace window: if the new link can't come up either, the
             // session ends like any other disconnect instead of dialing
             // a dead transport forever.
             self.disconnectedSince = Date()
+            self.transportMigrationDeadline = Date().addingTimeInterval(self.disconnectGraceSeconds)
             self.connectionReady = false
             self.currentPathDirectLink = false   // the new transport re-classifies
             self.dialGeneration += 1   // a dial still in flight must not adopt
@@ -1570,6 +1586,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self, !self.stopped, self.everConnected,
                   !self.connectionReady else { return }
+            if let deadline = self.transportMigrationDeadline, Date() < deadline {
+                Log.info("service withdrawn during transport switch — waiting for reconnect grace")
+                return
+            }
             self.reportGone("service withdrawn and connection down — receiver app is gone, ending session")
         }
     }
@@ -1753,6 +1773,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         awaitingWake = false
         consecutiveRefusals = 0
         disconnectedSince = nil
+        transportMigrationDeadline = nil
         needsKeyframe = true   // new peer needs SPS/PPS + IDR
         resetFrameRateLimiterForReconnect()
         // Announce an already-running stream before enabling frame sends on
@@ -1939,7 +1960,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self, self.probeRoundGeneration == round else { return }
             for probe in self.upgradeProbes {
                 // Name it like the other outcomes: the host, without the port.
-                let host = if case .hostPort(let host, _) = probe.endpoint { "\(host)" } else { "\(probe.endpoint)" }
+                let host: String
+                if case .hostPort(let hostValue, _) = probe.endpoint { host = "\(hostValue)" } else { host = "\(probe.endpoint)" }
                 self.probeOutcomes.append("\(host) no answer in 3s")
             }
             self.upgradeProbes.forEach { $0.cancel() }
@@ -2317,6 +2339,29 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func suppressCapturedCursor(on displayID: CGDirectDisplayID) {
+        guard localCursor, displayID != 0 else { return }
+        cursorSuppressionLock.lock()
+        let old = suppressedCursorDisplayID
+        guard old != displayID else {
+            cursorSuppressionLock.unlock()
+            return
+        }
+        suppressedCursorDisplayID = displayID
+        cursorSuppressionLock.unlock()
+
+        BackgroundCursor.hide(displayID: displayID)
+        if old != 0 { BackgroundCursor.show(displayID: old) }
+    }
+
+    private func releaseCapturedCursorSuppression() {
+        cursorSuppressionLock.lock()
+        let old = suppressedCursorDisplayID
+        suppressedCursorDisplayID = 0
+        cursorSuppressionLock.unlock()
+        if old != 0 { BackgroundCursor.show(displayID: old) }
+    }
+
     /// Sprite changes (arrow ↔ I-beam ↔ resize…) must land fast or the wrong
     /// cursor shows over hot areas — poll at 30Hz on the main thread (NSCursor
     /// is AppKit), hash the raw bitmap, and only PNG-encode + send on change.
@@ -2500,7 +2545,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard displaySize.width > 0, displaySize.height > 0 else { return }
         let image = cursor.image
         guard let tiff = image.tiffRepresentation else { return }
-        let hash = tiff.hashValue ^ Int(displaySize.width) &* 31
+        // Accessibility's pointer-size slider scales the WindowServer cursor,
+        // not NSCursor.image.size (which stays 17x23 points). Apply the same
+        // user setting to the local sprite and include it in the dedup key so
+        // changing the slider updates an already connected session.
+        let accessibility = UserDefaults(suiteName: "com.apple.universalaccess")
+        let rawScale = accessibility?.double(forKey: "mouseDriverCursorSize") ?? 1
+        let cursorScale = rawScale == 0 ? 1 : min(max(rawScale, 1), 4)
+        let scaleKey = Int((cursorScale * 10_000).rounded())
+        let hash = tiff.hashValue ^ Int(displaySize.width) &* 31 ^ scaleKey &* 131
         guard hash != lastCursorPNGHash else { return }
         guard let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]),
@@ -2512,8 +2565,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // sprite without knowing capture scale or HiDPI factor.
         let msg = String(format:
             "{\"type\":\"cursorImg\",\"nw\":%.5f,\"nh\":%.5f,\"ax\":%.3f,\"ay\":%.3f,\"png\":\"%@\"}",
-            size.width / displaySize.width,
-            size.height / displaySize.height,
+            size.width * cursorScale / displaySize.width,
+            size.height * cursorScale / displaySize.height,
             size.width > 0 ? hot.x / size.width : 0,
             size.height > 0 ? hot.y / size.height : 0,
             png.base64EncodedString())
@@ -2751,8 +2804,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         #endif
         // Low-latency rate control, with a fallback for Macs that have none:
         // see `VideoEncoder.specifications`. (`-lowlatency NO` for A/B.)
-        let lowLatency = UserDefaults.standard.object(forKey: "lowlatency") == nil
-            || UserDefaults.standard.bool(forKey: "lowlatency")
+        // Standard real-time VideoToolbox was faster than low-latency rate
+        // control on the tested M1. Keep an explicit opt-in for other systems.
+        let lowLatency = UserDefaults.standard.bool(forKey: "lowlatency")
         #if DEBUG
         // -bitrate <Mbps>: dev override for the wired-bitrate A/B (#322 step 1).
         let bitrateOverride = UserDefaults.standard.integer(forKey: "bitrate")
@@ -3225,8 +3279,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         pipelineLock.lock()
         captureGeneration &+= 1
         activeStreamConfiguration = nil
-        frameRateLimiter = FrameRateLimiter(framesPerSecond: 60)
+        frameRateLimiter = FrameRateLimiter(framesPerSecond: 120)
         pipelineLock.unlock()
+        releaseCapturedCursorSuppression()
         captureDisplayID = 0
         queue.async { self.captureSourceCheck = CaptureSourceCheck() }
         if discardingLastFrame {
