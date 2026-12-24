@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.36.0](https://github.com/Prom1seCN/opendisplay-120hz/compare/v1.35.0...v1.36.0) (2026-12-24)
+
+
+### Features
+
+* add 120 Hz sender and cursor fixes ([0c52e3c](https://github.com/Prom1seCN/opendisplay-120hz/commit/0c52e3ce5e278a6c8a54c64671da7ae692f3220c))
+
 ## [1.35.0](https://github.com/peetzweg/opendisplay/compare/v1.34.0...v1.35.0) (2026-12-14)
 
 
